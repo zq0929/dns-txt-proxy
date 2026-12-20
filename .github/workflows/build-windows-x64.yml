@@ -1,0 +1,130 @@
+name: Build Windows (x64)
+
+# 手动触发，或推送 tag 时自动构建并发布
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 确认运行架构
+        shell: pwsh
+        run: |
+          Write-Host "PROCESSOR_ARCHITECTURE: $env:PROCESSOR_ARCHITECTURE"
+          Write-Host "OS: $env:OS  ARCH: $env:VSCMD_ARG_TGT_ARCH"
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+            Write-Error "不是 x64 runner（实际: $env:PROCESSOR_ARCHITECTURE）"
+            exit 1
+          }
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: 安装依赖
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install -r windows/requirements.txt
+          python -m pip install pyinstaller
+          python -c "import platform,sys; print('python arch:', platform.machine(), '| bits:', 64 if sys.maxsize > 2**32 else 32)"
+
+      - name: 准备默认配置文件
+        shell: pwsh
+        run: |
+          if (-not (Test-Path config.conf)) {
+            Copy-Item config.conf.example config.conf
+          }
+
+      - name: 语法检查
+        shell: pwsh
+        run: |
+          python -m py_compile dns-txt-proxy.py
+          python -m py_compile windows/main.py
+          python -m py_compile windows/proxy_manager.py
+          python -m py_compile windows/settings.py
+          python -m py_compile windows/log_handler.py
+          python -m py_compile windows/gui/main_window.py
+          python -m py_compile windows/gui/proxy_dialog.py
+          python -m py_compile windows/gui/log_viewer.py
+          python -m py_compile windows/build_exe.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: 打包 Windows exe
+        shell: pwsh
+        env:
+          APP_NAME: DNS-TXT-Proxy-Manager
+          # 单文件 exe，方便直接下载运行
+          ONE_DIR: '0'
+        run: |
+          python windows/build_exe.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $exe = "dist\DNS-TXT-Proxy-Manager.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "没有生成 exe"
+            Get-ChildItem -Recurse dist | Select-Object FullName
+            exit 1
+          }
+          $item = Get-Item $exe
+          Write-Host "exe: $($item.FullName)"
+          Write-Host "size: $([math]::Round($item.Length/1MB,2)) MB"
+
+          # 读取 PE 头确认是 64 位（PE32+ = 0x20B）
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $magic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("PE magic: 0x{0:X}  machine: 0x{1:X}" -f $magic, $machine)
+          if ($magic -ne 0x20B) { Write-Error "不是 64 位 PE（magic=0x$('{0:X}' -f $magic)）"; exit 1 }
+          if ($machine -ne 0x8664) { Write-Error "不是 x64 架构（machine=0x$('{0:X}' -f $machine)）"; exit 1 }
+          Write-Host "✓ 确认是 x86_64 Windows 可执行文件"
+
+      - name: 冒烟测试（校验内置资源）
+        shell: pwsh
+        run: |
+          python windows/smoke_test.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: 打包 zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\DNS-TXT-Proxy-Manager.exe", "config.conf.example" `
+            -DestinationPath "dist\DNS-TXT-Proxy-Manager-windows-x64.zip" -Force
+          Get-ChildItem dist | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}}
+          $hash = (Get-FileHash "dist\DNS-TXT-Proxy-Manager-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  DNS-TXT-Proxy-Manager-windows-x64.zip" | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: DNS-TXT-Proxy-Manager-windows-x64
+          path: |
+            dist/DNS-TXT-Proxy-Manager-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: 发布 Release（仅 tag 触发）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/DNS-TXT-Proxy-Manager-windows-x64.zip
+            dist/SHA256SUMS.txt

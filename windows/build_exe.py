@@ -22,13 +22,32 @@ IS_MAC = sys.platform == "darwin"
 APP_NAME = os.environ.get("APP_NAME", "DNS-TXT-Proxy-Manager")
 ONE_DIR = os.environ.get("ONE_DIR", "") == "1"
 
+# 生成的图标写到构建临时目录，避免改动仓库里被跟踪的 icon.ico
+BUILD_TMP = None
+
+
+def _tmp_icon_dir() -> str:
+    global BUILD_TMP
+    if BUILD_TMP is None:
+        BUILD_TMP = tempfile.mkdtemp(prefix="dnsproxy-icon-")
+    return BUILD_TMP
+
 
 def ensure_icon():
     """返回当前平台可用的图标路径，没有就现生成一个"""
     if IS_MAC and os.path.exists(ICON_ICNS):
         return ICON_ICNS
     if IS_WIN and os.path.exists(ICON_ICO):
-        return ICON_ICO
+        # 仓库里的 icon.ico 只有 64x64，Windows 任务栏/资源管理器大图标会糊。
+        # 若发现尺寸不足则重建一个多尺寸 ico。
+        try:
+            from PIL import Image
+            with Image.open(ICON_ICO) as _im:
+                sizes = _im.info.get('sizes') or {_im.size}
+            if max(s[0] for s in sizes) >= 256:
+                return ICON_ICO
+        except Exception:
+            return ICON_ICO
     try:
         from PIL import Image, ImageDraw, ImageFont
     except ImportError:
@@ -55,13 +74,20 @@ def ensure_icon():
         draw.text((56, 90), text, fill='white')
 
     try:
-        os.makedirs(os.path.dirname(ICON_ICO), exist_ok=True)
         if IS_MAC:
-            img.save(ICON_ICNS, format="ICNS")
-            return ICON_ICNS
-        img.save(ICON_ICO, format="ICO",
-                 sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-        return ICON_ICO
+            # .icns 需要多分辨率，交给 Pillow 从 256x256 生成
+            if os.path.exists(ICON_ICNS):
+                return ICON_ICNS
+            path = os.path.join(_tmp_icon_dir(), "icon.icns")
+            img.save(path, format="ICNS")
+            return path
+        # 注意：Pillow 用 sizes= 生成 ICO 时各尺寸都从原图缩放；
+        # 原图是 256x256，所以能得到清晰的 16~256 全套。
+        path = os.path.join(_tmp_icon_dir(), "icon.ico")
+        img.save(path, format="ICO",
+                 sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
+                        (64, 64), (128, 128), (256, 256)])
+        return path
     except Exception:
         return None
 
@@ -127,6 +153,8 @@ def main():
         subprocess.check_call(cmd)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        if BUILD_TMP:
+            shutil.rmtree(BUILD_TMP, ignore_errors=True)
 
     if IS_MAC:
         produced = os.path.join(PROJECT_ROOT, "dist", f"{APP_NAME}.app")
@@ -141,6 +169,9 @@ def main():
         print("（目录产物）")
     elif os.path.exists(produced):
         print(f"大小：{os.path.getsize(produced) / 1024 / 1024:.1f} MB")
+
+    # 供 CI 校验产物路径
+    print(f"::artifact::{produced}")
 
 
 if __name__ == "__main__":
