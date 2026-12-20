@@ -11,6 +11,8 @@ Linux    : python windows/build_exe.py        -> dist/DNS-TXT-Proxy-Manager
 import os
 import sys
 import subprocess
+import shutil
+import tempfile
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_ICO = os.path.join(PROJECT_ROOT, "windows", "resources", "icon.ico")
@@ -73,6 +75,17 @@ def main():
     core_script = os.path.join(PROJECT_ROOT, "dns-txt-proxy.py")
     config_file = os.path.join(PROJECT_ROOT, "config.conf.example")
 
+    # 修复：--add-data 的 DEST 被当成【目录】，写 "xxx:config.conf" 会让包里
+    # 出现一个名为 config.conf 的目录（里面塞 config.conf.example），
+    # 于是首次运行时"把内置配置复制到可写目录"这一步永远失败。
+    # 正确做法是让源文件名就叫 config.conf，并把它放到包根目录 "."。
+    staging = tempfile.mkdtemp(prefix="dnsproxy-build-")
+    staged_config = os.path.join(staging, "config.conf")
+    if os.path.exists(config_file):
+        shutil.copy2(config_file, staged_config)
+    else:
+        open(staged_config, "w", encoding="utf-8").write("[global]\n")
+
     # PyInstaller 的 --add-data 分隔符：Windows 是 ;，其它平台是 :
     sep = os.pathsep
 
@@ -83,7 +96,7 @@ def main():
         "--windowed",
         f"--name={APP_NAME}",
         "--add-data", f"{core_script}{sep}.",
-        "--add-data", f"{config_file}{sep}config.conf",
+        "--add-data", f"{staged_config}{sep}.",
         # dnspython 的 resolver 是动态加载的，必须显式声明
         "--hidden-import", "dns.resolver",
         "--hidden-import", "dns.rdatatype",
@@ -110,7 +123,10 @@ def main():
 
     print("正在打包...")
     print(" ".join(cmd))
-    subprocess.check_call(cmd)
+    try:
+        subprocess.check_call(cmd)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
     if IS_MAC:
         produced = os.path.join(PROJECT_ROOT, "dist", f"{APP_NAME}.app")

@@ -81,6 +81,24 @@ jobs:
             *) echo "::error::产物不是 x86_64（实际: $ARCHS）"; exit 1 ;;
           esac
 
+      - name: 校验内置资源
+        run: |
+          set -e
+          RES="dist/DNS-TXT-Proxy-Manager.app/Contents/Resources"
+          echo "--- Resources ---"
+          ls -l "$RES" | head -20
+          # 核心脚本必须存在，否则 GUI 加载 DynamicProxy 会失败
+          test -f "$RES/dns-txt-proxy.py" || { echo "::error::包内缺少 dns-txt-proxy.py"; exit 1; }
+          # 内置配置必须是【文件】而不是目录
+          # （--add-data 的 DEST 会被当成目录，写成 config.conf 就会变成一个目录）
+          if [ -d "$RES/config.conf" ]; then
+            echo "::error::config.conf 被打成了目录，首次运行无法复制默认配置"
+            ls -R "$RES/config.conf"
+            exit 1
+          fi
+          test -f "$RES/config.conf" || { echo "::error::包内缺少 config.conf"; exit 1; }
+          echo "内置 config.conf 大小: $(wc -c < "$RES/config.conf") 字节"
+
       - name: 打包 zip
         run: |
           cd dist
