@@ -170,6 +170,36 @@ python windows\build_exe.py
 
 ---
 
+### 4.1 macOS 图形界面模式（Intel / Apple Silicon）
+
+用 GitHub Actions 在官方 Intel runner 上构建 **x86_64** 版本，产物是 `.app` 应用包：
+
+1. 打开仓库的 **Actions** → 左侧 **Build macOS (Intel x86_64)** → **Run workflow**
+2. 跑完后在该次运行页面底部下载 `DNS-TXT-Proxy-Manager-macos-x86_64` 这个 artifact
+3. 解压得到 `DNS-TXT-Proxy-Manager.app`，拖到「应用程序」文件夹即可
+
+也可以打 tag 自动发布 Release：
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+**首次打开**：应用未做 Apple 公证（没有开发者证书签名），macOS 会提示"无法验证开发者"。
+任选一种方式放行：
+
+```bash
+# 方式一：命令行移除隔离属性
+xattr -cr /Applications/DNS-TXT-Proxy-Manager.app
+
+# 方式二：系统设置 → 隐私与安全性 → 仍要打开
+```
+
+配置文件位置（macOS）：`~/Library/Application Support/DNS-TXT-Proxy/config.conf`
+
+> Apple Silicon 机器可以经 Rosetta 2 运行 x86_64 版本；若想要原生 arm64，
+> 把工作流里的 `runs-on` 改成 `macos-15` 即可。
+
+---
+
 ### 5. 将脚本注册为系统服务
 [各环境把脚本注册为系统服务](各环境把脚本注册为系统服务.md)
 

@@ -17,11 +17,38 @@ def _get_base_path() -> str:
     return os.path.dirname(os.path.dirname(__file__))
 
 
+def get_app_data_dir() -> str:
+    """可写的数据目录。
+
+    修复：原来把 config.conf / settings.json 写到 sys.executable 同目录，
+    在 macOS 上那就是 .app/Contents/MacOS/ 内部——包内目录只读，
+    且 App 被移动或经 Gatekeeper 沙箱化（translocation）后配置就丢了。
+    """
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support/DNS-TXT-Proxy")
+    elif sys.platform.startswith("win"):
+        base = os.path.join(
+            os.environ.get("APPDATA") or os.path.expanduser("~"),
+            "DNS-TXT-Proxy")
+    else:
+        base = os.path.join(
+            os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+            "dns-txt-proxy")
+    try:
+        os.makedirs(base, exist_ok=True)
+    except Exception:
+        return os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) \
+            else os.path.dirname(os.path.dirname(__file__))
+    return base
+
+
 def _get_core():
     global _core_module
     if _core_module is not None:
         return _core_module
     core_path = os.path.join(_get_base_path(), "dns-txt-proxy.py")
+    if not os.path.exists(core_path):
+        raise FileNotFoundError(f"找不到核心脚本: {core_path}")
     spec = importlib.util.spec_from_file_location("dns_txt_proxy_core", core_path)
     _core_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(_core_module)
@@ -32,7 +59,12 @@ def _get_config_path(custom_path: Optional[str] = None) -> str:
     if custom_path:
         return custom_path
     if getattr(sys, 'frozen', False):
-        exe_dir = os.path.dirname(sys.executable)
+        # Windows 上仍然优先放在 exe 旁边（符合原行为、便于携带）；
+        # macOS/Linux 放到可写的数据目录
+        if sys.platform.startswith("win"):
+            exe_dir = os.path.dirname(sys.executable)
+        else:
+            exe_dir = get_app_data_dir()
         local_conf = os.path.join(exe_dir, "config.conf")
         if not os.path.exists(local_conf):
             bundled = os.path.join(_get_base_path(), "config.conf")
@@ -127,6 +159,8 @@ class ProxyManager:
     def add_proxy(self, name: str, data: dict) -> None:
         if name in self._proxies:
             raise ValueError(f"代理 '{name}' 已存在")
+        # 修复：原来不检查端口冲突，两个映射绑同一端口时第二个会静默 bind 失败
+        self._check_port_conflict(name, int(data['local_port']), protocol=data.get('protocol', 'tcp'))
 
         config = self._read_config()
         config[name] = {
@@ -143,6 +177,17 @@ class ProxyManager:
         proxy = self._create_proxy(name, data)
         self._start_proxy_internal(name, proxy)
 
+    def _check_port_conflict(self, name: str, port: int, protocol: str = 'tcp') -> None:
+        """检查同一协议下是否已有其它【运行中】的代理占用该端口"""
+        protocol = (protocol or 'tcp').lower()
+        for other_name, other in list(self._proxies.items()):
+            if other_name == name or not other.running:
+                continue
+            if other.local_port == port and other.protocol == protocol:
+                raise ValueError(
+                    f"端口 {port} 已被「{other_name}」占用（{protocol}）"
+                )
+
     def remove_proxy(self, name: str) -> None:
         with self._lock:
             proxy = self._proxies.pop(name, None)
@@ -156,6 +201,14 @@ class ProxyManager:
         self._write_config(config)
 
     def _force_stop(self, proxy) -> None:
+        # 修复：原来只关了两个 socket，UDP 每客户端的 socket 会泄漏
+        stop = getattr(proxy, 'stop', None)
+        if callable(stop):
+            try:
+                stop()
+                return
+            except Exception:
+                pass
         proxy.running = False
         try:
             if proxy.server_socket:
@@ -170,6 +223,12 @@ class ProxyManager:
 
     def update_proxy(self, old_name: str, data: dict) -> None:
         new_name = data.get('name', old_name)
+        # 修复：改名撞到另一个已存在的映射时，原来会把对方的配置段直接删掉
+        if new_name != old_name and new_name in self._proxies:
+            raise ValueError(f"代理 '{new_name}' 已存在")
+        self._check_port_conflict(
+            old_name, int(data['local_port']), data.get('protocol', 'tcp'))
+
         with self._lock:
             proxy = self._proxies.pop(old_name, None)
             self._threads.pop(old_name, None)
@@ -179,8 +238,6 @@ class ProxyManager:
         config = self._read_config()
         if config.has_section(old_name):
             config.remove_section(old_name)
-        if config.has_section(new_name) and new_name != old_name:
-            config.remove_section(new_name)
         config[new_name] = {
             'domain': data['domain'],
             'local_port': str(data['local_port']),
@@ -242,6 +299,7 @@ class ProxyManager:
         with self._lock:
             self._proxies.clear()
             self._threads.clear()
+        # 等旧线程真正退出并释放端口，否则紧接着 bind 同一个端口会 EADDRINUSE
         time.sleep(0.5)
         return self.load_config()
 

@@ -8,6 +8,7 @@ import dns.resolver
 import argparse
 import select
 import os
+import ipaddress
 from collections import deque
 import logging
 from logging.handlers import TimedRotatingFileHandler
@@ -17,6 +18,55 @@ import sys
 
 SocketAddress = Tuple[str, int]
 UDPClientMap = Dict[SocketAddress, float]
+
+
+def _txt_to_text(ans) -> str:
+    """把一条 TXT 答案还原成字符串。
+
+    TXT 记录可能被拆成多个字符串（"1.2.3.4" ":5000"），
+    ans.to_text() 会得到 '"1.2.3.4" ":5000"'，直接 strip('"') 会拼出错误结果，
+    这里按 dnspython 提供的 strings 字段原样拼接。
+    """
+    strings = getattr(ans, 'strings', None)
+    if strings:
+        return b''.join(strings).decode('utf-8', errors='ignore')
+    return ans.to_text().replace('"', '')
+
+
+def parse_txt_endpoint(text: str) -> Optional[SocketAddress]:
+    """解析 TXT 中的 "IP:端口"（兼容 IPv6 与 [IPv6]:端口）。
+
+    :return: 合法则返回 (ip, port)，否则返回 None
+    """
+    text = text.strip().strip('"').strip()
+    if not text:
+        return None
+
+    if text.startswith('['):
+        # [2001:db8::1]:5000
+        end = text.find(']')
+        if end < 0 or not text[end + 1:].startswith(':'):
+            return None
+        ip, port_str = text[1:end], text[end + 2:]
+    else:
+        # 修复：IPv6 里本身就有冒号，必须用 rsplit 从最后一段切
+        ip, _, port_str = text.rpartition(':')
+        if not ip:
+            return None
+
+    ip = ip.strip()
+    port_str = port_str.strip()
+    if not ip or not port_str.isdigit():
+        return None
+    port = int(port_str)
+    if not 1 <= port <= 65535:
+        return None
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    return (ip, port)
+
 
 def get_log_path(log_file: Optional[str]) -> Optional[str]:
     """获取日志文件路径"""
@@ -31,7 +81,11 @@ def setup_logging(log_path: Optional[str]):
 
     handlers = [logging.StreamHandler()]
     if log_path:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        # 修复：log_file 为相对路径（如 "dns-txt-proxy.log"）时
+        # os.path.dirname() 返回空串，os.makedirs('') 会抛 FileNotFoundError
+        log_dir = os.path.dirname(os.path.abspath(log_path))
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         file_handler = TimedRotatingFileHandler(
             log_path, when="midnight", interval=1, backupCount=7, encoding="utf-8"
         )
@@ -56,7 +110,9 @@ class DynamicProxy:
                  dns_timeout: int = 5, stability_threshold: int = 3,
                  dns_servers: Optional[List[str]] = None,
                  logger: Optional[logging.Logger] = None,
-                 section: str = "main"):
+                 section: str = "main",
+                 tcp_idle_timeout: int = 0,
+                 connect_timeout: float = 10.0):
         """
         初始化 DynamicProxy 实例
 
@@ -70,22 +126,30 @@ class DynamicProxy:
         :param dns_servers: DNS服务器IP列表
         :param logger: 日志记录器
         :param section: 配置节名称
+        :param tcp_idle_timeout: TCP 连接空闲多少秒后断开（0 表示不断开）
+        :param connect_timeout: 连接目标地址的超时时间（秒）
         """
         self.domain = domain
         self.local_port = local_port
         self.protocol = protocol.lower()
-        self.check_interval = check_interval
+        # 修复：interval 允许配成 0，会导致 while 循环空转、疯狂请求 DNS
+        self.check_interval = max(1, check_interval)
         self.udp_buffer_size = udp_buffer_size
         self.target: Optional[SocketAddress] = None
         self.running = False
         self.server_socket: Optional[socket.socket] = None
-        self.client_map: UDPClientMap = {}
         self.is_windows = os.name == 'nt'
         self.udp_target_socket: Optional[socket.socket] = None
+        # 每个 UDP 客户端独享一个目标 socket，否则回包无法区分是给哪个客户端的
+        self.client_sockets: Dict[SocketAddress, socket.socket] = {}
+        self.client_last_active: UDPClientMap = {}
+        self._udp_lock = threading.Lock()
         self.dns_timeout = dns_timeout
         self.stability_threshold = max(1, stability_threshold)
         self.logger = logger or logging.getLogger(__name__)
         self.section = section
+        self.tcp_idle_timeout = max(0, tcp_idle_timeout)
+        self.connect_timeout = connect_timeout
 
         self.resolver = dns.resolver.Resolver()
         self.resolver.timeout = self.dns_timeout
@@ -112,11 +176,9 @@ class DynamicProxy:
         try:
             answers = self.resolver.resolve(self.domain, 'TXT', lifetime=self.dns_timeout)
             for ans in answers:
-                txt_data = ans.to_text().strip('"')
-                if ':' in txt_data:
-                    ip, port_str = txt_data.split(':', 1)
-                    if ip and port_str.isdigit():
-                        return (ip, int(port_str))
+                endpoint = parse_txt_endpoint(_txt_to_text(ans))
+                if endpoint:
+                    return endpoint
             self.logger.warning(f"{self.domain} TXT记录格式不正确")
             return None
         except dns.resolver.NXDOMAIN:
@@ -124,6 +186,12 @@ class DynamicProxy:
             return None
         except dns.resolver.Timeout:
             self.logger.warning(f"{self.domain} 解析超时")
+            return None
+        except dns.resolver.NoAnswer:
+            self.logger.warning(f"{self.domain} 没有 TXT 记录")
+            return None
+        except dns.resolver.NoNameservers:
+            self.logger.warning(f"{self.domain} 没有可用的 DNS 服务器")
             return None
         except Exception as e:
             self.logger.warning(f"{self.domain} TXT记录解析失败: {str(e)}")
@@ -185,12 +253,13 @@ class DynamicProxy:
 
         :return: 创建的UDP套接字
         """
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        family = socket.AF_INET6 if self.target and ':' in self.target[0] else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
         if self.is_windows:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             try:
-                sock.bind(('0.0.0.0', 0))
+                sock.bind(('::' if family == socket.AF_INET6 else '0.0.0.0', 0))
             except:
                 pass
         sock.settimeout(1.0)
@@ -207,13 +276,23 @@ class DynamicProxy:
             return
         target_socket: Optional[socket.socket] = None
         try:
-            target_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            family = socket.AF_INET6 if ':' in self.target[0] else socket.AF_INET
+            target_socket = socket.socket(family, socket.SOCK_STREAM)
+            # 修复：原来没有超时，目标不可达时线程会永久卡在 connect 上
+            target_socket.settimeout(self.connect_timeout)
             target_socket.connect(self.target)
+            target_socket.settimeout(None)
             sockets = [client_socket, target_socket]
             while True:
-                readable, _, _ = select.select(sockets, [], [], 5)
+                # 修复：原来 select 超时 5 秒无数据就 break，
+                # 导致「空闲 5 秒以上的长连接」（如 SSH、WireGuard-TCP、数据库连接池）被无端断开。
+                # 现在只有显式配置了 tcp_idle_timeout 才会因空闲断开。
+                timeout = self.tcp_idle_timeout if self.tcp_idle_timeout > 0 else None
+                readable, _, _ = select.select(sockets, [], [], timeout)
                 if not readable:
-                    break
+                    if self.tcp_idle_timeout > 0:
+                        break
+                    continue
                 for sock in readable:
                     data = sock.recv(4096)
                     if not data:
@@ -223,14 +302,17 @@ class DynamicProxy:
         except Exception as e:
             self.logger.error(f"{self.domain} TCP代理错误: {str(e)}")
         finally:
-            client_socket.close()
-            if target_socket:
-                target_socket.close()
+            for sock in (client_socket, target_socket):
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
 
     def udp_client_listener(self) -> None:
         """监听UDP客户端数据包"""
         while self.running:
-            if not self.target or not self.udp_target_socket or not self.server_socket:
+            if not self.target or not self.server_socket:
                 time.sleep(1)
                 continue
             try:
@@ -240,64 +322,107 @@ class DynamicProxy:
                 data, client_addr = self.server_socket.recvfrom(self.udp_buffer_size)
                 if not data:
                     continue
-                self.client_map[client_addr] = time.time()
-                self.udp_target_socket.sendto(data, self.target)
+                self._udp_forward(data, client_addr)
             except socket.timeout:
                 continue
+            except OSError as e:
+                # 关闭 socket 时 select/recvfrom 会抛 OSError，属于正常退出路径
+                if self.running:
+                    self.logger.error(f"{self.domain} UDP客户端监听错误: {str(e)}")
+                time.sleep(0.2)
             except Exception as e:
                 self.logger.error(f"{self.domain} UDP客户端监听错误: {str(e)}")
 
-    def udp_target_listener(self) -> None:
-        """监听UDP客户端数据包"""
+    def _udp_forward(self, data: bytes, client_addr: SocketAddress) -> None:
+        """把客户端数据发给目标地址。
+
+        修复：原实现所有客户端共用同一个 udp_target_socket，
+        回包时用 _find_recent_client() 猜一个客户端，多客户端并发时会串包
+        （例如两个 WireGuard/QUIC 客户端同时在线，回包可能发给错误的人）。
+        现在每个客户端独占一个已 connect 到目标的 socket，回包天然对应。
+        """
+        target = self.target
+        if not target:
+            return
+        with self._udp_lock:
+            sock = self.client_sockets.get(client_addr)
+            need_new = sock is None
+            if need_new:
+                try:
+                    sock = self.create_udp_socket()
+                    sock.connect(target)
+                except Exception as e:
+                    self.logger.error(f"{self.domain} 创建UDP目标socket失败: {str(e)}")
+                    if sock:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                    return
+                self.client_sockets[client_addr] = sock
+                threading.Thread(
+                    target=self._udp_reply_listener,
+                    args=(client_addr, sock),
+                    daemon=True
+                ).start()
+            self.client_last_active[client_addr] = time.time()
+
+        try:
+            sock.send(data)
+        except OSError as e:
+            self.logger.error(f"{self.domain} UDP转发失败: {str(e)}")
+            self._drop_client(client_addr)
+
+    def _udp_reply_listener(self, client_addr: SocketAddress, sock: socket.socket) -> None:
+        """接收目标返回的UDP数据并回送给对应客户端"""
         while self.running:
-            if not self.target or not self.udp_target_socket or not self.server_socket:
-                time.sleep(1)
-                continue
+            with self._udp_lock:
+                if self.client_sockets.get(client_addr) is not sock:
+                    return
             try:
-                ready_to_read, _, _ = select.select([self.udp_target_socket], [], [], 1)
-                if not ready_to_read:
-                    continue
-                data, _ = self.udp_target_socket.recvfrom(self.udp_buffer_size)
-                if not data:
-                    continue
-                client_addr = self._find_recent_client()
-                if client_addr:
-                    self.server_socket.sendto(data, client_addr)
+                data = sock.recv(self.udp_buffer_size)
             except socket.timeout:
                 continue
-            except Exception as e:
-                self.logger.error(f"{self.domain} UDP目标监听错误: {str(e)}")
+            except OSError:
+                return
+            if not data:
+                continue
+            with self._udp_lock:
+                self.client_last_active[client_addr] = time.time()
+            try:
+                if self.server_socket:
+                    self.server_socket.sendto(data, client_addr)
+            except OSError as e:
+                self.logger.error(f"{self.domain} UDP回包失败: {str(e)}")
+                return
 
-    def _find_recent_client(self) -> Optional[SocketAddress]:
-        """
-        查找最近活跃的客户端地址
-
-        :return: 最近活跃的客户端地址，如果没有则返回 None
-        """
-        current_time = time.time()
-        for addr, last_active in self.client_map.items():
-            if current_time - last_active < 30:
-                return addr
-        return None
+    def _drop_client(self, client_addr: SocketAddress) -> None:
+        """关闭并移除某个客户端的UDP socket"""
+        with self._udp_lock:
+            sock = self.client_sockets.pop(client_addr, None)
+            self.client_last_active.pop(client_addr, None)
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     def udp_proxy_handler(self) -> None:
-        """
-        查找最近活跃的客户端地址
-
-        :return: 最近活跃的客户端地址，如果没有则返回 None
-        """
-        self.udp_target_socket = self.create_udp_socket()
+        """启动UDP代理"""
         threading.Thread(target=self.udp_client_listener, daemon=True).start()
-        threading.Thread(target=self.udp_target_listener, daemon=True).start()
         self._cleanup_expired_clients()
 
     def _cleanup_expired_clients(self) -> None:
         """清理过期的客户端记录"""
         while self.running:
             current_time = time.time()
-            for addr in list(self.client_map.keys()):
-                if current_time - self.client_map[addr] > 30:
-                    del self.client_map[addr]
+            with self._udp_lock:
+                expired = [
+                    addr for addr, last in self.client_last_active.items()
+                    if current_time - last > 60
+                ]
+            for addr in expired:
+                self._drop_client(addr)
             time.sleep(5)
 
     def start_server(self) -> None:
@@ -322,7 +447,7 @@ class DynamicProxy:
         """启动TCP服务器"""
         if not self.server_socket:
             return
-        self.server_socket.listen(5)
+        self.server_socket.listen(128)
         while self.running:
             try:
                 self.server_socket.settimeout(1)
@@ -334,6 +459,14 @@ class DynamicProxy:
                 ).start()
             except socket.timeout:
                 continue
+            except OSError:
+                # 停止时 close() 会让 accept 抛 OSError，不该当成错误刷屏
+                if not self.running:
+                    break
+                time.sleep(0.2)
+            except Exception as e:
+                self.logger.error(f"{self.domain} 接受连接失败: {str(e)}")
+                time.sleep(0.2)
 
     def start(self) -> None:
         """启动TCP服务器"""
@@ -348,16 +481,32 @@ class DynamicProxy:
             self.logger.info(f"{self.domain} 用户中断，正在退出...")
         finally:
             self.running = False
-            if self.server_socket:
-                try:
-                    self.server_socket.close()
-                except:
-                    pass
-            if self.udp_target_socket:
-                try:
-                    self.udp_target_socket.close()
-                except:
-                    pass
+            self.stop()
+
+    def stop(self) -> None:
+        """停止代理并释放所有 socket"""
+        self.running = False
+        if self.server_socket:
+            try:
+                self.server_socket.close()
+            except Exception:
+                pass
+            self.server_socket = None
+        if self.udp_target_socket:
+            try:
+                self.udp_target_socket.close()
+            except Exception:
+                pass
+            self.udp_target_socket = None
+        with self._udp_lock:
+            socks = list(self.client_sockets.values())
+            self.client_sockets.clear()
+            self.client_last_active.clear()
+        for sock in socks:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 def load_config_and_start(config_file: str):
@@ -367,6 +516,10 @@ def load_config_and_start(config_file: str):
     :param config_file: 配置文件路径
     """
     config = configparser.ConfigParser()
+    # 修复：配置文件不存在时 config.sections() 为空，程序会「静默空转」
+    if not os.path.exists(config_file):
+        logging.error(f"配置文件不存在: {config_file}")
+        sys.exit(1)
     config.read(config_file, encoding="utf-8")
 
     log_file = None
@@ -379,13 +532,19 @@ def load_config_and_start(config_file: str):
     for section in config.sections():
         if section == "global":
             continue
-        domain = config.get(section, "domain")
-        local_port = config.getint(section, "local_port")
-        protocol = config.get(section, "protocol", fallback="tcp")
-        interval = config.getint(section, "interval", fallback=10)
-        stability = config.getint(section, "stability", fallback=3)
-        dns_servers = config.get(section, "dns_servers", fallback="")
-        dns_servers_list = dns_servers.split() if dns_servers else None
+        # 修复：某个 section 少写 domain / 端口写成非法值时，原来会直接抛异常
+        # 把整个进程带崩（其他本来正常的代理也一起挂掉）
+        try:
+            domain = config.get(section, "domain")
+            local_port = config.getint(section, "local_port")
+            protocol = config.get(section, "protocol", fallback="tcp")
+            interval = config.getint(section, "interval", fallback=10)
+            stability = config.getint(section, "stability", fallback=3)
+            dns_servers = config.get(section, "dns_servers", fallback="")
+            dns_servers_list = dns_servers.split() if dns_servers else None
+        except Exception as e:
+            logging.error(f"配置节 [{section}] 无效，已跳过: {e}")
+            continue
 
         section_logger = SectionLoggerAdapter(logging.getLogger(__name__), {"section": section})
 
@@ -397,13 +556,17 @@ def load_config_and_start(config_file: str):
         proxies.append(proxy)
         threading.Thread(target=proxy.start, daemon=True).start()
 
+    if not proxies:
+        logging.error("配置文件中没有任何有效的代理配置")
+        sys.exit(1)
+
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
         logging.info("检测到 Ctrl+C，正在停止所有代理...")
         for p in proxies:
-            p.running = False
+            p.stop()
         time.sleep(1)
 
 if __name__ == "__main__":
@@ -417,6 +580,8 @@ if __name__ == "__main__":
     parser.add_argument('--dns-servers', nargs='*', help='DNS服务器IP列表')
     parser.add_argument('--config', help='配置文件路径（未指定domain时使用）', default="config.conf")
     parser.add_argument('--log-file', help='日志文件路径（可选）')
+    parser.add_argument('--tcp-idle-timeout', type=int, default=0,
+                        help='TCP连接空闲多少秒后断开（0=不断开，默认0）')
 
     args = parser.parse_args()
 
@@ -429,7 +594,8 @@ if __name__ == "__main__":
             protocol=args.protocol,
             check_interval=args.interval,
             stability_threshold=args.stability,
-            dns_servers=args.dns_servers
+            dns_servers=args.dns_servers,
+            tcp_idle_timeout=args.tcp_idle_timeout
         )
         proxy.start()
     else:

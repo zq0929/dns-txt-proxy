@@ -8,6 +8,14 @@ DEFAULT_SETTINGS = {"config_path": ""}
 
 def _get_settings_dir() -> str:
     if getattr(sys, 'frozen', False):
+        # 修复：macOS 的 sys.executable 在 .app 包内（只读），
+        # 写 settings.json 会失败。改用可写的数据目录。
+        if sys.platform == "darwin" or not sys.platform.startswith("win"):
+            try:
+                from .proxy_manager import get_app_data_dir
+                return get_app_data_dir()
+            except Exception:
+                return os.path.expanduser("~")
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.dirname(__file__))
 

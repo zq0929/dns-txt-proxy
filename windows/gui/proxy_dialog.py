@@ -11,7 +11,6 @@ class ProxyDialog(ctk.CTkToplevel):
         self.geometry("480x420")
         self.resizable(False, False)
         self.transient(parent)
-        self.grab_set()
 
         self.result: Optional[dict] = None
         self._data = data or {}
@@ -21,6 +20,15 @@ class ProxyDialog(ctk.CTkToplevel):
             self._load_data(data)
 
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        # 修复：窗口还没显示出来就 grab_set()，在 macOS 上会抛
+        # "grab failed: window not viewable"；延后到窗口可见后再抓取
+        self.after(50, self._grab)
+
+    def _grab(self):
+        try:
+            self.grab_set()
+        except Exception:
+            pass
 
     def _build_ui(self):
         self.grid_columnconfigure(1, weight=1)
@@ -65,7 +73,6 @@ class ProxyDialog(ctk.CTkToplevel):
         self.dns_entry = ctk.CTkEntry(
             self, placeholder_text="多个用空格分隔，留空使用默认"
         )
-        self.dns_entry.insert(0, "223.5.5.5 223.6.6.6")
         self.dns_entry.grid(row=row, column=1, padx=(0, 20), pady=8, sticky="ew")
 
         frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -94,7 +101,6 @@ class ProxyDialog(ctk.CTkToplevel):
     def _load_data(self, data: dict):
         self.name_entry.delete(0, "end")
         self.name_entry.insert(0, data.get('name', ''))
-        self.name_entry.configure(placeholder_text=data.get('name', ''))
         self.domain_entry.delete(0, "end")
         self.domain_entry.insert(0, data.get('domain', ''))
         self.port_entry.delete(0, "end")
@@ -122,8 +128,19 @@ class ProxyDialog(ctk.CTkToplevel):
         if " " in name:
             self._show_error("名称不能包含空格")
             return None
+        # 修复：名称会直接当 configparser 的 section 名，
+        # 含 ] [ = : 或与 global 重名会导致写配置后读不回来
+        if any(ch in name for ch in "[]=:"):
+            self._show_error("名称不能包含 [ ] = : 这些字符")
+            return None
+        if name.lower() == "global":
+            self._show_error("名称不能是 global（保留名称）")
+            return None
         if not domain:
             self._show_error("请输入域名")
+            return None
+        if " " in domain:
+            self._show_error("域名不能包含空格")
             return None
         if not port_str or not port_str.isdigit():
             self._show_error("本地端口必须为数字")
@@ -139,6 +156,9 @@ class ProxyDialog(ctk.CTkToplevel):
                 self._show_error("检查间隔必须为数字")
                 return None
             interval = int(interval_str)
+            if interval < 1:
+                self._show_error("检查间隔至少为 1 秒")
+                return None
 
         stability = 3
         if stability_str:
@@ -146,6 +166,9 @@ class ProxyDialog(ctk.CTkToplevel):
                 self._show_error("稳定次数必须为数字")
                 return None
             stability = int(stability_str)
+            if stability < 1:
+                self._show_error("稳定次数至少为 1")
+                return None
 
         return {
             'name': name,

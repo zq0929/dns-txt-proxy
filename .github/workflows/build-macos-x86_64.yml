@@ -1,0 +1,108 @@
+name: Build macOS (Intel x86_64)
+
+# 手动触发，或推送 tag 时自动构建并发布
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-x86_64:
+    # 官方 GitHub 托管的 Intel macOS runner（macos-13 已下线，用这两个）
+    runs-on: macos-15-intel
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 确认运行架构
+        run: |
+          echo "uname -m: $(uname -m)"
+          echo "python arch: $(python3 -c 'import platform; print(platform.machine())')"
+          # 这个 job 必须是 Intel，否则产物就是 arm64
+          test "$(uname -m)" = "x86_64" || { echo "::error::不是 Intel runner"; exit 1; }
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: 安装依赖
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -m pip install -r windows/requirements.txt
+          python3 -m pip install pyinstaller
+
+      - name: 准备默认配置文件
+        run: |
+          if [ ! -f config.conf ]; then
+            cp config.conf.example config.conf
+          fi
+
+      - name: 语法检查
+        run: |
+          python3 -m py_compile dns-txt-proxy.py
+          python3 -m py_compile windows/main.py
+          python3 -m py_compile windows/proxy_manager.py
+          python3 -m py_compile windows/settings.py
+          python3 -m py_compile windows/log_handler.py
+          python3 -m py_compile windows/gui/main_window.py
+          python3 -m py_compile windows/gui/proxy_dialog.py
+          python3 -m py_compile windows/gui/log_viewer.py
+
+      - name: 打包 macOS 应用
+        env:
+          APP_NAME: DNS-TXT-Proxy-Manager
+          # macOS 上 --windowed 产出的是 .app 包，用 onedir 结构最稳（启动快、不会被 Gatekeeper 拦）
+          ONE_DIR: '1'
+        run: |
+          python3 windows/build_exe.py
+
+      - name: 校验产物架构
+        run: |
+          set -e
+          APP="dist/DNS-TXT-Proxy-Manager.app"
+          BIN="$APP/Contents/MacOS/DNS-TXT-Proxy-Manager"
+          test -d "$APP" || { echo "::error::没有生成 .app"; ls -R dist; exit 1; }
+          test -f "$BIN" || { echo "::error::找不到可执行文件"; ls -R "$APP"; exit 1; }
+          echo "--- file ---"
+          file "$BIN"
+          echo "--- lipo ---"
+          lipo -info "$BIN"
+          ARCHS=$(lipo -archs "$BIN")
+          echo "archs: $ARCHS"
+          case "$ARCHS" in
+            *x86_64*) ;;
+            *) echo "::error::产物不是 x86_64（实际: $ARCHS）"; exit 1 ;;
+          esac
+
+      - name: 打包 zip
+        run: |
+          cd dist
+          # 用 ditto 保留 .app 的符号链接与权限（zip 命令会破坏 bundle）
+          ditto -c -k --sequesterRsrc --keepParent DNS-TXT-Proxy-Manager.app \
+            DNS-TXT-Proxy-Manager-macos-x86_64.zip
+          ls -lh
+          shasum -a 256 DNS-TXT-Proxy-Manager-macos-x86_64.zip | tee SHA256SUMS.txt
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: DNS-TXT-Proxy-Manager-macos-x86_64
+          path: |
+            dist/DNS-TXT-Proxy-Manager-macos-x86_64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: 发布 Release（仅 tag 触发）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/DNS-TXT-Proxy-Manager-macos-x86_64.zip
+            dist/SHA256SUMS.txt

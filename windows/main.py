@@ -3,7 +3,6 @@ import os
 import threading
 import time
 import logging
-import winreg
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -11,6 +10,13 @@ from windows.log_handler import RingBufferHandler
 from windows.proxy_manager import ProxyManager
 from windows.gui.main_window import MainWindow
 from windows import settings
+
+# 修复：winreg 只在 Windows 上存在，顶层 import 会让程序在 macOS/Linux 上
+# 直接 ModuleNotFoundError 起不来，也无法跨平台打包。
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "DNS-TXT-Proxy-Manager"
@@ -20,8 +26,12 @@ def _is_frozen():
     return getattr(sys, 'frozen', False)
 
 
+def _autostart_supported() -> bool:
+    return winreg is not None and _is_frozen()
+
+
 def _autostart_is_enabled() -> bool:
-    if not _is_frozen():
+    if not _autostart_supported():
         return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0,
@@ -35,7 +45,7 @@ def _autostart_is_enabled() -> bool:
 
 
 def _autostart_set(enable: bool) -> bool:
-    if not _is_frozen():
+    if not _autostart_supported():
         return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0,
@@ -55,12 +65,27 @@ def _autostart_set(enable: bool) -> bool:
 
 
 def _create_tray_image():
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
     img = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.ellipse([2, 2, 62, 62], fill='#1976D2')
     draw.ellipse([10, 10, 54, 54], fill='#1565C0')
-    draw.text((20, 16), "DNS", fill='white')
+    # 修复：默认位图字体渲染 "DNS" 会溢出 64x64，改用真实字体并居中
+    try:
+        font = ImageFont.truetype("arial.ttf", 18)
+    except Exception:
+        try:
+            font = ImageFont.load_default(size=18)
+        except Exception:
+            font = ImageFont.load_default()
+    text = "DNS"
+    try:
+        box = draw.textbbox((0, 0), text, font=font)
+        w, h = box[2] - box[0], box[3] - box[1]
+        draw.text(((64 - w) / 2 - box[0], (64 - h) / 2 - box[1]),
+                  text, fill='white', font=font)
+    except Exception:
+        draw.text((14, 22), text, fill='white')
     return img
 
 
@@ -86,9 +111,11 @@ def main():
     log_handler.setFormatter(fmt)
     root_logger.addHandler(log_handler)
 
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    root_logger.addHandler(console)
+    # 修复：--windowed 打包后 sys.stderr 为 None，StreamHandler 写日志会抛异常
+    if sys.stderr is not None:
+        console = logging.StreamHandler()
+        console.setFormatter(fmt)
+        root_logger.addHandler(console)
 
     logger = logging.getLogger(__name__)
 
@@ -106,6 +133,7 @@ def main():
     window = MainWindow(manager, log_handler,
                         on_config_change=on_config_change)
 
+    tray_started = False
     try:
         import pystray
         from pystray import MenuItem as Item
@@ -122,7 +150,7 @@ def main():
             Item("显示管理窗口", on_show, default=True),
             pystray.Menu.SEPARATOR,
         ]
-        if _is_frozen():
+        if _autostart_supported():
             items.append(
                 Item(_make_autostart_text, _toggle_autostart,
                      checked=lambda item: _autostart_is_enabled())
@@ -139,10 +167,17 @@ def main():
 
         t = threading.Thread(target=icon.run, daemon=True)
         t.start()
+        tray_started = True
         logger.info("系统托盘已启动")
-    except ImportError:
-        logger.warning("pystray 未安装，直接显示窗口")
+    except Exception as e:
+        # 修复：原来只捕获 ImportError，pystray 在无桌面环境（如 CI、SSH、
+        # macOS 未授权辅助功能）下抛别的异常会让程序直接退出
+        logger.warning(f"系统托盘不可用（{type(e).__name__}: {e}），直接显示窗口")
         window.deiconify()
+
+    # 修复：托盘没起来时点窗口关闭按钮会把窗口 withdraw 掉，
+    # 之后既没有托盘图标也没有窗口，程序变成"幽灵进程"无法再打开。
+    window.set_tray_available(tray_started)
 
     window.mainloop()
 

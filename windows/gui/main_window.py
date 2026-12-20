@@ -1,4 +1,5 @@
 import os
+import sys
 import socket
 import tkinter.filedialog as tkfd
 import tkinter.messagebox as tkmb
@@ -20,17 +21,33 @@ COL_W = [120, 200, 150, 50, 85, 200, 90]
 ROW_H = 32
 ROW_PAD = 22
 
+# 修复：Windows 有 "Microsoft YaHei"，macOS/Linux 没有，直接写死会回落到
+# Tk 默认字体（中文可能变方块）。这里按平台挑一个可用字体。
+def _ui_font(size=11, weight="normal"):
+    if sys.platform == "darwin":
+        family = "PingFang SC"
+    elif sys.platform.startswith("win"):
+        family = "Microsoft YaHei"
+    else:
+        family = "Noto Sans CJK SC"
+    return (family, size, weight)
+
 
 def get_local_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0)
+        # 修复：settimeout(0) 会把 socket 设成非阻塞，connect 可能直接抛
+        # BlockingIOError；这里用 UDP connect（不发包）配合小超时更稳
+        s.settimeout(1)
         s.connect(("223.5.5.5", 53))
         ip = s.getsockname()[0]
         s.close()
         return ip
     except Exception:
-        pass
+        try:
+            s.close()
+        except Exception:
+            pass
     try:
         hostname = socket.gethostname()
         return socket.gethostbyname(hostname)
@@ -40,6 +57,9 @@ def get_local_ip() -> str:
 
 
 def _trunc(text, max_len):
+    # 修复：target 为 None 时会 TypeError
+    if not text:
+        return ""
     if len(text) > max_len:
         return text[:max_len - 2] + ".."
     return text
@@ -56,6 +76,8 @@ class MainWindow(ctk.CTk):
         self._row_frames: dict[str, ctk.CTkFrame] = {}
         self._row_actions: dict[str, dict] = {}
         self._local_ip = get_local_ip()
+        self._tray_available = True
+        self._refresh_job = None
 
         self.title("DNS TXT Proxy 管理器")
         self.geometry("1080x650")
@@ -65,6 +87,10 @@ class MainWindow(ctk.CTk):
         self._rebuild_rows()
         self._schedule_refresh()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def set_tray_available(self, available: bool):
+        """托盘不可用时，关闭窗口应该真正退出而不是缩到看不见的地方"""
+        self._tray_available = available
 
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
@@ -95,7 +121,7 @@ class MainWindow(ctk.CTk):
         hdrs = ["名称", "域名", "监听地址", "协议", "状态", "当前目标", "操作"]
         for i, t in enumerate(hdrs):
             lbl = ctk.CTkLabel(header, text=t, width=COL_W[i],
-                               font=("Microsoft YaHei", 11, "bold"), anchor="w")
+                               font=_ui_font(11, "bold"), anchor="w")
             lbl.place(x=COL_X[i], y=4)
 
         self.rows_frame = ctk.CTkScrollableFrame(self)
@@ -131,7 +157,7 @@ class MainWindow(ctk.CTk):
 
         name_lbl = ctk.CTkLabel(
             frame, text=_trunc(name, 18), anchor="w",
-            font=("Microsoft YaHei", 12, "bold"), width=COL_W[0], height=ROW_PAD)
+            font=_ui_font(12, "bold"), width=COL_W[0], height=ROW_PAD)
         name_lbl.place(x=COL_X[0], y=5)
         name_lbl.bind("<Button-1>", _click)
         name_lbl.bind("<Double-1>", _dblclick)
@@ -241,8 +267,15 @@ class MainWindow(ctk.CTk):
         self._manager.start_proxy(name)
         row = self._row_actions.get(name)
         if row:
-            row['running'] = True
+            # 修复：原来无论 start_proxy 是否真的成功都把 UI 标成「运行中」，
+            # 端口被占用/配置缺失时会显示假状态。改为读真实状态。
+            row['running'] = self._manager.is_running(name)
             self._update_row_ui(name)
+            if not row['running']:
+                tkmb.showerror(
+                    "启动失败",
+                    f"「{name}」启动失败，请检查端口是否被占用（详见日志）",
+                    parent=self)
 
     def _on_row_stop(self, name: str):
         self._manager.stop_proxy(name)
@@ -301,6 +334,8 @@ class MainWindow(ctk.CTk):
                 self._rebuild_rows()
             except ValueError as e:
                 tkmb.showerror("错误", str(e), parent=self)
+            except Exception as e:
+                tkmb.showerror("错误", f"添加失败: {e}", parent=self)
 
     def _on_edit(self):
         name = self._selected_name
@@ -322,16 +357,26 @@ class MainWindow(ctk.CTk):
         dialog = ProxyDialog(self, title="编辑端口映射", data=data)
         self.wait_window(dialog)
         if dialog.result:
-            self._manager.update_proxy(name, dialog.result)
-            self._rebuild_rows()
+            try:
+                self._manager.update_proxy(name, dialog.result)
+                self._selected_name = dialog.result.get('name', name)
+                self._rebuild_rows()
+            except ValueError as e:
+                tkmb.showerror("错误", str(e), parent=self)
+            except Exception as e:
+                tkmb.showerror("错误", f"保存失败: {e}", parent=self)
 
     def _on_settings(self):
         self.update_idletasks()
         current = self._manager.get_config_path()
+        init_dir = os.path.dirname(current) if current else None
+        if init_dir and not os.path.isdir(init_dir):
+            init_dir = None
         path = tkfd.askopenfilename(
             title="选择配置文件",
-            filetypes=[("配置文件", "*.conf;*.ini"), ("所有文件", "*.*")],
-            initialdir=os.path.dirname(current) if current else None,
+            # 修复：tk 的 filetypes 模式串要用空格分隔，写成 "*.conf;*.ini" 不生效
+            filetypes=[("配置文件", "*.conf *.ini"), ("所有文件", "*.*")],
+            initialdir=init_dir,
             parent=self)
         if not path:
             return
@@ -348,9 +393,13 @@ class MainWindow(ctk.CTk):
                 self._on_config_change(path)
 
     def _reload_from_config(self):
-        self._manager.reload_config()
-        self._rebuild_rows()
-        self.refresh_btn.configure(text="⟳ 刷新")
+        try:
+            self._manager.reload_config()
+            self._selected_name = None
+            self._rebuild_rows()
+            self.refresh_btn.configure(text="⟳ 刷新")
+        except Exception as e:
+            tkmb.showerror("刷新失败", str(e), parent=self)
 
     def _schedule_refresh(self):
         for s in self._manager.get_status_list():
@@ -361,10 +410,26 @@ class MainWindow(ctk.CTk):
                 row['running'] = s['running']
                 self._update_row_ui(s['name'])
             row['target_lbl'].configure(text=_trunc(s['target'], 30))
-        self.after(3000, self._schedule_refresh)
+        # 修复：原来没有保存 after 的 id，窗口销毁后定时器仍会回调到已销毁控件
+        self._refresh_job = self.after(3000, self._schedule_refresh)
 
     def iconify(self):
         self.withdraw()
 
     def _on_close(self):
-        self.withdraw()
+        # 有托盘时最小化到托盘；没有托盘时必须退出，否则窗口再也打不开
+        if self._tray_available:
+            self.withdraw()
+        else:
+            self.quit()
+
+    def destroy(self):
+        # 退出前取消定时刷新，避免 "invalid command name" 报错
+        job = getattr(self, '_refresh_job', None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._refresh_job = None
+        super().destroy()

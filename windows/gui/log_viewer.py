@@ -1,5 +1,18 @@
+import sys
+
 import customtkinter as ctk
 from ..log_handler import RingBufferHandler
+
+
+def _mono_font(size=11):
+    """按平台选一个可用的等宽字体（macOS 没有 Consolas）"""
+    if sys.platform == "darwin":
+        family = "Menlo"
+    elif sys.platform.startswith("win"):
+        family = "Consolas"
+    else:
+        family = "DejaVu Sans Mono"
+    return (family, size)
 
 
 class LogViewer(ctk.CTkFrame):
@@ -34,7 +47,7 @@ class LogViewer(ctk.CTkFrame):
             command=self._clear
         ).grid(row=0, column=2)
 
-        self.text = ctk.CTkTextbox(self, font=("Consolas", 11), wrap="none")
+        self.text = ctk.CTkTextbox(self, font=_mono_font(11), wrap="none")
         self.text.grid(row=1, column=0, sticky="nsew")
 
         self._schedule_poll()
@@ -47,15 +60,34 @@ class LogViewer(ctk.CTkFrame):
 
     def _clear(self):
         self.text.delete("0.0", "end")
-        self._last_count = 0
+        # 用累计条数做游标，清空后继续从当前位置往后读
+        self._last_count = self._handler.get_total()
 
     def _schedule_poll(self):
         self._refresh()
-        self.after(1000, self._schedule_poll)
+        self._poll_job = self.after(1000, self._schedule_poll)
+
+    def destroy(self):
+        job = getattr(self, '_poll_job', None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._poll_job = None
+        super().destroy()
 
     def _refresh(self):
+        total = self._handler.get_total()
+        if total == self._last_count:
+            return
         all_logs = self._handler.get_all()
-        new_logs = all_logs[self._last_count:]
+        # 修复：环形缓冲满了之后会丢弃最旧记录，len(all_logs) 恒等于 maxlen，
+        # 原来用 len() 当游标会导致缓冲写满后日志界面彻底不再刷新。
+        # 现在用累计写入条数定位「还没显示过的那一段」。
+        produced = total - self._last_count
+        new_logs = all_logs[-produced:] if produced <= len(all_logs) else all_logs
+        self._last_count = total
         filter_text = self.filter_var.get().strip().lower()
 
         if new_logs:
@@ -66,5 +98,3 @@ class LogViewer(ctk.CTkFrame):
 
             if self._auto_scroll:
                 self.text.see("end")
-
-            self._last_count = len(all_logs)
