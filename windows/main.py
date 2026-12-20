@@ -111,6 +111,15 @@ def main():
     log_handler.setFormatter(fmt)
     root_logger.addHandler(log_handler)
 
+    # 修复：Windows 英文系统控制台默认 cp1252，中文日志会抛 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc and enc not in ("utf8", "utf8mb4"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     # 修复：--windowed 打包后 sys.stderr 为 None，StreamHandler 写日志会抛异常
     if sys.stderr is not None:
         console = logging.StreamHandler()

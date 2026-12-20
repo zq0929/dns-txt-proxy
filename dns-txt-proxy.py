@@ -79,6 +79,16 @@ def setup_logging(log_path: Optional[str]):
     for handler in logging.root.handlers[:]:
         logging.root.removeHandler(handler)
 
+    # 修复：Windows 英文系统下 stdout 是 cp1252，日志里的中文会抛
+    # UnicodeEncodeError 导致代理线程直接崩掉。
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc and enc not in ("utf8", "utf8mb4"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     handlers = [logging.StreamHandler()]
     if log_path:
         # 修复：log_file 为相对路径（如 "dns-txt-proxy.log"）时

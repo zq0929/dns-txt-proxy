@@ -14,6 +14,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import windows.build_exe as build
 
 
+def _force_utf8_stdout():
+    """Windows 英文系统 stdout 是 cp1252，打印中文会抛 UnicodeEncodeError"""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc and enc not in ("utf8", "utf8mb4"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def check_icon():
     build.IS_WIN = sys.platform.startswith("win")
     build.IS_MAC = sys.platform == "darwin"
@@ -65,6 +76,7 @@ def check_core_loadable():
 
 
 def main():
+    _force_utf8_stdout()
     print("冒烟检查:")
     check_icon()
     check_staged_config()

@@ -26,6 +26,20 @@ ONE_DIR = os.environ.get("ONE_DIR", "") == "1"
 BUILD_TMP = None
 
 
+def _force_utf8_stdout():
+    """修复：Windows 上 Python 的 stdout 默认走 ANSI 代码页（英文系统是 cp1252），
+    脚本里 print 中文会直接抛 UnicodeEncodeError 中断打包。
+    GitHub 的 windows-latest runner 就是这种情况。"""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc in ("utf8", "utf8mb4"):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _tmp_icon_dir() -> str:
     global BUILD_TMP
     if BUILD_TMP is None:
@@ -93,6 +107,7 @@ def ensure_icon():
 
 
 def main():
+    _force_utf8_stdout()
     print("正在安装 PyInstaller...")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
 
