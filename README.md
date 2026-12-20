@@ -170,6 +170,28 @@ python windows\build_exe.py
 
 ---
 
+### 4.0 用 GitHub Actions 构建 Windows x64 版
+
+不用本机装 Python，直接在 GitHub 上构建 **x64** 单文件 exe：
+
+1. 打开仓库的 **Actions** → 左侧 **Build Windows (x64)** → **Run workflow**
+2. 跑完后在该次运行页面底部下载 `DNS-TXT-Proxy-Manager-windows-x64` 这个 artifact
+3. 解压得到 `DNS-TXT-Proxy-Manager.exe`（约 20 MB），双击即可运行
+
+工作流会校验 PE 头，确保产物确实是 64 位：
+```
+PE magic: 0x20B (PE32+ 64bit)   machine: 0x8664 (x86_64)
+```
+
+同样支持 tag 自动发布 Release：
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+配置文件位置（Windows）：exe 同目录的 `config.conf`（首次运行自动从内置模板生成）
+
+---
+
 ### 4.1 macOS 图形界面模式（Intel / Apple Silicon）
 
 用 GitHub Actions 在官方 Intel runner 上构建 **x86_64** 版本，产物是 `.app` 应用包：
