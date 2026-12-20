@@ -162,12 +162,27 @@ class DynamicProxy:
         self.connect_timeout = connect_timeout
 
         self.resolver = dns.resolver.Resolver()
-        self.resolver.timeout = self.dns_timeout
-        self.resolver.lifetime = self.dns_timeout
+        # 修复（重要）：原来 timeout == lifetime == dns_timeout，
+        # 而 dnspython 每次查询的超时是 min(lifetime - elapsed, timeout)。
+        # 两者相等时，第 1 个包超时就已经用光 lifetime，直接抛 LifetimeTimeout，
+        # 结果是「只发 1 个 UDP 包、丢包即失败、零重试」。
+        # 单台 DNS 服务器 + 偶发丢包（UDP 53 很常见）就会表现为持续"解析超时"。
+        # 正确做法：单次 timeout 明显小于总 lifetime，让 dnspython 能重试多个服务器/多轮。
+        self.resolver.timeout = max(1.0, self.dns_timeout / 2.5)
+        self.resolver.lifetime = max(self.resolver.timeout + 1.0, self.dns_timeout)
         if dns_servers:
             self.resolver.nameservers = dns_servers
         else:
             self.resolver.nameservers = ['8.8.8.8', '8.8.4.4']
+        # 解析失败时自动补一组备用 DNS，避免用户只配了一台服务器时毫无冗余
+        self._dns_servers = list(self.resolver.nameservers)
+        self._dns_servers_fallback = ['223.5.5.5', '119.29.29.29']
+        # 连续失败多少次才切换备用 DNS；连续成功多少次才切回配置的 DNS
+        self._dns_failover_after = 2
+        self._dns_restore_after = 5
+        # 探测配置 DNS 的冷却时间（秒），避免每次都白等一个超时
+        self._dns_probe_cooldown = max(60.0, float(self.dns_timeout) * 10)
+        self._last_restore_probe = 0.0
 
         self.recent_resolutions: deque[SocketAddress] = deque(
             maxlen=self.stability_threshold
@@ -176,6 +191,8 @@ class DynamicProxy:
             self.resolver.cache = None
         except AttributeError:
             pass
+        self._consecutive_dns_failures = 0
+        self._dns_healthy_streak = 0
 
     def resolve_txt(self) -> Optional[SocketAddress]:
         """
@@ -184,28 +201,111 @@ class DynamicProxy:
         :return: 解析成功返回 (IP, 端口) 元组，失败返回 None
         """
         try:
-            answers = self.resolver.resolve(self.domain, 'TXT', lifetime=self.dns_timeout)
+            answers = self.resolver.resolve(
+                self.domain, 'TXT', lifetime=self.dns_timeout)
             for ans in answers:
                 endpoint = parse_txt_endpoint(_txt_to_text(ans))
                 if endpoint:
+                    self._on_resolve_success()
                     return endpoint
             self.logger.warning(f"{self.domain} TXT记录格式不正确")
             return None
         except dns.resolver.NXDOMAIN:
             self.logger.warning(f"{self.domain} 域名不存在")
             return None
-        except dns.resolver.Timeout:
-            self.logger.warning(f"{self.domain} 解析超时")
-            return None
         except dns.resolver.NoAnswer:
             self.logger.warning(f"{self.domain} 没有 TXT 记录")
             return None
-        except dns.resolver.NoNameservers:
-            self.logger.warning(f"{self.domain} 没有可用的 DNS 服务器")
+        except (dns.resolver.Timeout, dns.resolver.NoNameservers) as e:
+            self._on_resolve_failure(type(e).__name__)
             return None
         except Exception as e:
             self.logger.warning(f"{self.domain} TXT记录解析失败: {str(e)}")
             return None
+
+    def _on_resolve_success(self) -> None:
+        """解析成功：累计健康次数，并（在合适时机）探测性切回配置的 DNS。
+
+        修复：不能一成功就切回，也不能只靠成功次数——当配置的 DNS 只是
+        「偶发可用」时，会出现「切回 -> 失败 -> 再切走」的来回抖动，
+        实测最坏耗时翻倍到 10s+。改为：先用配置的 DNS 单独探一次，
+        真的通了才切回，否则继续用备用 DNS。
+        """
+        self._dns_healthy_streak += 1
+        if self._consecutive_dns_failures:
+            self.logger.info(
+                f"{self.domain} 解析已恢复正常"
+                f"（此前连续失败 {self._consecutive_dns_failures} 次）")
+            self._consecutive_dns_failures = 0
+        if list(self.resolver.nameservers) == self._dns_servers:
+            return
+        # 正在用备用 DNS。只有攒够健康次数、且离上次探测超过冷却时间，
+        # 才去试一下配置的 DNS，避免每次都白等一个超时。
+        now = time.time()
+        if self._dns_healthy_streak < self._dns_restore_after:
+            return
+        if now - self._last_restore_probe < self._dns_probe_cooldown:
+            return
+        self._last_restore_probe = now
+        self._dns_healthy_streak = 0
+        if self._probe_configured_dns():
+            self._restore_configured_dns()
+
+    def _probe_configured_dns(self) -> bool:
+        """用配置的 DNS 单独试查一次，确认真的可用。
+
+        使用独立的 Resolver 实例，避免影响当前正在用的 resolver。
+        """
+        try:
+            probe = dns.resolver.Resolver()
+            probe.nameservers = list(self._dns_servers)
+            probe.timeout = self.resolver.timeout
+            probe.lifetime = self.resolver.timeout * 2
+            try:
+                probe.cache = None
+            except AttributeError:
+                pass
+            probe.resolve(self.domain, 'TXT', lifetime=probe.lifetime)
+            return True
+        except Exception:
+            return False
+
+    def _on_resolve_failure(self, err_name: str) -> None:
+        """解析失败：累计失败次数并切到备用 DNS"""
+        self._dns_healthy_streak = 0
+        self._consecutive_dns_failures += 1
+        if self._consecutive_dns_failures >= self._dns_failover_after:
+            self._switch_to_fallback_dns()
+        # 失败次数多时降低日志噪音
+        n = self._consecutive_dns_failures
+        if n == 1 or n % 10 == 0:
+            self.logger.warning(
+                f"{self.domain} 解析超时"
+                f"（连续 {n} 次，当前 DNS: {','.join(self.resolver.nameservers)}）")
+        else:
+            self.logger.debug(f"{self.domain} 解析失败({err_name})，第 {n} 次")
+
+    def _switch_to_fallback_dns(self) -> None:
+        """连续失败后切到备用 DNS；恢复后由调用方切回"""
+        try:
+            if list(self.resolver.nameservers) != self._dns_servers_fallback:
+                self.resolver.nameservers = list(self._dns_servers_fallback)
+                self.logger.info(
+                    f"{self.domain} 已切换到备用 DNS: "
+                    f"{','.join(self._dns_servers_fallback)}")
+        except Exception:
+            pass
+
+    def _restore_configured_dns(self) -> None:
+        """解析成功后切回用户配置的 DNS"""
+        try:
+            if list(self.resolver.nameservers) != self._dns_servers:
+                self.resolver.nameservers = list(self._dns_servers)
+                self.logger.info(
+                    f"{self.domain} 已恢复使用配置的 DNS: "
+                    f"{','.join(self._dns_servers)}")
+        except Exception:
+            pass
 
     def check_update(self, is_initial_check: bool = False) -> None:
         """
